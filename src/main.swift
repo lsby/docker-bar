@@ -1,8 +1,386 @@
 import Cocoa
 
+// MARK: - 核心抽象（Colima / OrbStack）
+
+enum CoreBackend: String, CaseIterable {
+    case colima
+    case orbstack
+
+    static let defaultsKey = "coreBackend"
+    static let bundleId = "com.lsby.DockerBar"
+
+    static var current: CoreBackend {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: defaultsKey), let core = CoreBackend(rawValue: raw) {
+                return core
+            }
+            return .colima
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey)
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .colima: return "Colima"
+        case .orbstack: return "OrbStack"
+        }
+    }
+
+    // MARK: 路径查找
+
+    static func firstExisting(_ candidates: [String], fallback: String) -> String {
+        let fm = FileManager.default
+        for path in candidates where fm.fileExists(atPath: path) {
+            return path
+        }
+        return fallback
+    }
+
+    static let colimaPath: String = {
+        return firstExisting([
+            NSHomeDirectory() + "/.homebrew/bin/colima",
+            "/opt/homebrew/bin/colima",
+            "/usr/local/bin/colima",
+            "/usr/bin/colima"
+        ], fallback: "colima")
+    }()
+
+    // orbctl 路径，找不到返回 nil
+    static var orbctlPath: String? {
+        let found = firstExisting([
+            NSHomeDirectory() + "/.orbstack/bin/orbctl",
+            "/opt/homebrew/bin/orbctl",
+            "/usr/local/bin/orbctl",
+            "/Applications/OrbStack.app/Contents/MacOS/bin/orbctl"
+        ], fallback: "")
+        return found.isEmpty ? nil : found
+    }
+
+    private static let genericDockerCandidates = [
+        NSHomeDirectory() + "/.homebrew/bin/docker",
+        "/opt/homebrew/bin/docker",
+        "/usr/local/bin/docker",
+        "/usr/bin/docker"
+    ]
+
+    // 每次实时查找（不缓存，用户可能在运行期间安装）
+    var dockerPath: String {
+        switch self {
+        case .colima:
+            return CoreBackend.firstExisting(CoreBackend.genericDockerCandidates, fallback: "docker")
+        case .orbstack:
+            return CoreBackend.firstExisting([
+                NSHomeDirectory() + "/.orbstack/bin/docker",
+                "/Applications/OrbStack.app/Contents/MacOS/xbin/docker"
+            ] + CoreBackend.genericDockerCandidates, fallback: "docker")
+        }
+    }
+
+    // 每次实时检测（首次启动前 socket 尚不存在，不能缓存）
+    var sock: String {
+        switch self {
+        case .colima:
+            let primary = NSHomeDirectory() + "/.colima/default/docker.sock"
+            let fallback = NSHomeDirectory() + "/.colima/docker.sock"
+            if FileManager.default.fileExists(atPath: primary) {
+                return primary
+            }
+            return fallback
+        case .orbstack:
+            return NSHomeDirectory() + "/.orbstack/run/docker.sock"
+        }
+    }
+
+    var logPath: String {
+        switch self {
+        case .colima: return NSHomeDirectory() + "/.colima/_lima/colima/ha.stderr.log"
+        case .orbstack: return NSHomeDirectory() + "/.orbstack/log/vmgr.log"
+        }
+    }
+
+    // 日志文件不存在时改为打开这个文件夹（Colima 保持原样，始终 tail 日志文件）
+    var logFallbackFolder: String? {
+        switch self {
+        case .colima: return nil
+        case .orbstack: return NSHomeDirectory() + "/.orbstack/log"
+        }
+    }
+
+    var isInstalled: Bool {
+        let fm = FileManager.default
+        switch self {
+        case .colima:
+            return fm.fileExists(atPath: CoreBackend.colimaPath)
+        case .orbstack:
+            return fm.fileExists(atPath: "/Applications/OrbStack.app") || CoreBackend.orbctlPath != nil
+        }
+    }
+
+    // MARK: 运行判断
+
+    // Colima 保持原来的「socket 文件存在」；其余核心真正 ping（停止后 socket 文件可能残留）
+    var isRunning: Bool {
+        switch self {
+        case .colima:
+            return FileManager.default.fileExists(atPath: sock)
+        case .orbstack:
+            return CoreBackend.ping(sock: sock)
+        }
+    }
+
+    // 核心本身（虚拟机 / 后台进程）是否还活着。和 isRunning 不同：核心正在启动、
+    // 或 Docker 引擎卡住导致 /_ping 失败时，isRunning 是 false，但这里仍是 true。
+    // 只用于「要不要停、停干净没有」的判断（切换核心、退出回收），不用于状态灯。
+    var isActive: Bool {
+        if isRunning { return true }
+        switch self {
+        case .colima:
+            if CoreBackend.run(CoreBackend.colimaPath, ["status"], timeout: 15) == 0 { return true }
+            return CoreBackend.processAlive("limactl hostagent .*/\\.colima/_lima/colima")
+        case .orbstack:
+            if let orbctl = CoreBackend.orbctlPath {
+                let (code, out) = CoreBackend.runCapture(orbctl, ["status"], timeout: 15)
+                if code == 0 && out.trimmingCharacters(in: .whitespacesAndNewlines) != "Stopped" { return true }
+            }
+            return CoreBackend.processAlive("OrbStack Helper")
+        }
+    }
+
+    static func processAlive(_ pattern: String) -> Bool {
+        return run("/usr/bin/pgrep", ["-f", pattern], timeout: 5) == 0
+    }
+
+    // 轮询直到核心本身完全退出，最长 seconds 秒
+    func waitUntilInactive(seconds: Int) -> Bool {
+        for _ in 0..<seconds {
+            if !isActive { return true }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        return !isActive
+    }
+
+    // 通过 unix socket 发 GET /_ping，收到包含 "OK" 的响应才算运行；带超时，不起子进程
+    static func ping(sock: String, timeout: Int = 1) -> Bool {
+        guard FileManager.default.fileExists(atPath: sock) else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        if fd < 0 { return false }
+        defer { close(fd) }
+
+        var tv = timeval(tv_sec: timeout, tv_usec: 0)
+        let tvSize = socklen_t(MemoryLayout<timeval>.size)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, tvSize)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, tvSize)
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(sock.utf8CString)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        if pathBytes.count > capacity { return false }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: capacity) { dst in
+                for (i, b) in pathBytes.enumerated() { dst[i] = b }
+            }
+        }
+        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, addrLen) }
+        }
+        if rc != 0 { return false }
+
+        let request = Array("GET /_ping HTTP/1.0\r\n\r\n".utf8)
+        if write(fd, request, request.count) != request.count { return false }
+
+        var response = Data()
+        var buf = [UInt8](repeating: 0, count: 512)
+        for _ in 0..<8 {
+            let n = read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            response.append(buf, count: n)
+            if let text = String(data: response, encoding: .utf8), text.contains("OK") { return true }
+        }
+        return false
+    }
+
+    // 轮询直到运行状态符合预期，最长 seconds 秒
+    func waitUntil(running: Bool, seconds: Int) -> Bool {
+        for _ in 0..<seconds {
+            if isRunning == running { return true }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        return isRunning == running
+    }
+
+    // MARK: 执行命令
+
+    // 返回退出码；启动失败返回 -1，超时（被终止）返回 -2
+    @discardableResult
+    static func run(_ launchPath: String, _ args: [String], timeout: TimeInterval? = nil) -> Int32 {
+        let task = Process()
+        task.environment = AppDelegate.toolEnvironment
+        task.launchPath = launchPath
+        task.arguments = args
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
+        do {
+            try task.run()
+        } catch {
+            return -1
+        }
+        if let timeout = timeout {
+            if done.wait(timeout: .now() + timeout) == .timedOut {
+                task.terminate()
+                _ = done.wait(timeout: .now() + 3)
+                return -2
+            }
+        } else {
+            done.wait()
+        }
+        return task.terminationStatus
+    }
+
+    // 同 run，但收集标准输出
+    static func runCapture(_ launchPath: String, _ args: [String], timeout: TimeInterval) -> (Int32, String) {
+        let task = Process()
+        task.environment = AppDelegate.toolEnvironment
+        task.launchPath = launchPath
+        task.arguments = args
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
+        do {
+            try task.run()
+        } catch {
+            return (-1, "")
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            task.terminate()
+            _ = done.wait(timeout: .now() + 3)
+            return (-2, "")
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return (task.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    // MARK: 启动 / 停止 / 重启（均为阻塞调用，只能在后台线程用）
+
+    func start() -> Bool {
+        switch self {
+        case .colima:
+            AppDelegate.runCleanup()
+            return CoreBackend.run(CoreBackend.colimaPath, ["start"]) == 0
+        case .orbstack:
+            if isRunning { return true }
+            let ok: Bool
+            if let orbctl = CoreBackend.orbctlPath {
+                ok = CoreBackend.run(orbctl, ["start"]) == 0
+            } else {
+                ok = CoreBackend.run("/usr/bin/open", ["-a", "OrbStack"]) == 0
+            }
+            return ok && waitUntil(running: true, seconds: 60)
+        }
+    }
+
+    func stop() -> Bool {
+        switch self {
+        case .colima:
+            return CoreBackend.run(CoreBackend.colimaPath, ["stop"]) == 0
+        case .orbstack:
+            if let orbctl = CoreBackend.orbctlPath {
+                CoreBackend.run(orbctl, ["stop"])
+            } else {
+                CoreBackend.run("/usr/bin/osascript", ["-e", "quit app \"OrbStack\""])
+            }
+            // 等核心自身退出，而不只是 Docker 引擎不再响应
+            return waitUntilInactive(seconds: 30)
+        }
+    }
+
+    func restart() -> Bool {
+        switch self {
+        case .colima:
+            AppDelegate.runCleanup()
+            return CoreBackend.run(CoreBackend.colimaPath, ["restart"]) == 0
+        case .orbstack:
+            if let orbctl = CoreBackend.orbctlPath {
+                // restart 必须指定目标；docker 是 OrbStack 内置的 Docker 引擎（没建 Linux 机器时也存在）
+                return CoreBackend.run(orbctl, ["restart", "docker"]) == 0 && waitUntil(running: true, seconds: 60)
+            }
+            return stop() && start()
+        }
+    }
+
+    // MARK: 看门狗里「停止该核心」的 shell 片段
+
+    var watchdogStopScript: String {
+        switch self {
+        case .colima:
+            return """
+            # 先让 colima 正常关闭；20 秒内没关掉再强杀，避免留下孤儿进程
+            HA_PID=$(cat "$HOME/.colima/_lima/colima/ha.pid" 2>/dev/null)
+            VZ_PID=$(cat "$HOME/.colima/_lima/colima/vz.pid" 2>/dev/null)
+            colima stop 2>/dev/null &
+            STOP_PID=$!
+            for i in $(seq 1 20); do kill -0 "$STOP_PID" 2>/dev/null || break; sleep 1; done
+            if kill -0 "$STOP_PID" 2>/dev/null; then
+                kill "$STOP_PID" 2>/dev/null
+                [ -n "$HA_PID" ] && kill -TERM "$HA_PID" 2>/dev/null
+                [ -n "$VZ_PID" ] && kill -TERM "$VZ_PID" 2>/dev/null
+                sleep 2
+                [ -n "$HA_PID" ] && kill -9 "$HA_PID" 2>/dev/null
+                [ -n "$VZ_PID" ] && kill -9 "$VZ_PID" 2>/dev/null
+            fi
+            \(AppDelegate.cleanupScript)
+            """
+        case .orbstack:
+            if let orbctl = CoreBackend.orbctlPath {
+                return "\"\(orbctl)\" stop >/dev/null 2>&1"
+            }
+            return "osascript -e 'quit app \"OrbStack\"' >/dev/null 2>&1"
+        }
+    }
+
+    // 看门狗完整脚本：管道关闭后读 UserDefaults 里的当前核心，再决定怎么停
+    static var watchdogScript: String {
+        return """
+        cat > /dev/null
+        # 管道被操作系统内核关闭（主程序正常退出、闪退或被强杀）
+        # 核心可能在运行期间被切换，所以这里读当前核心；读不到（或旧版本存的其他值）就当 colima
+        CORE=$(defaults read \(bundleId) \(defaultsKey) 2>/dev/null)
+        case "$CORE" in
+        orbstack)
+        \(CoreBackend.orbstack.watchdogStopScript)
+        ;;
+        *)
+        \(CoreBackend.colima.watchdogStopScript)
+        ;;
+        esac
+        """
+    }
+}
+
+// MARK: - 字符串转义小工具
+
+func shellQuote(_ s: String) -> String {
+    return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+func appleScriptEscape(_ s: String) -> String {
+    return s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var statusMenuItem: NSMenuItem!
+    var coreMenuItem: NSMenuItem!
+    var coreSubMenu: NSMenu!
     var startMenuItem: NSMenuItem!
     var stopMenuItem: NSMenuItem!
     var restartMenuItem: NSMenuItem!
@@ -18,48 +396,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // 记录由 DockerBar 主动挂起的容器 ID，确保恢复时只恢复这批容器
     var pausedByDockerBarIds: Set<String> = []
 
-    // 动态检索 colima 与 docker 路径
-    lazy var colimaPath: String = {
-        let candidates = [
-            NSHomeDirectory() + "/.homebrew/bin/colima",
-            "/opt/homebrew/bin/colima",
-            "/usr/local/bin/colima",
-            "/usr/bin/colima"
-        ]
-        let fm = FileManager.default
-        for path in candidates {
-            if fm.fileExists(atPath: path) {
-                return path
-            }
-        }
-        return "colima"
-    }()
-
-    lazy var dockerPath: String = {
-        let candidates = [
-            NSHomeDirectory() + "/.homebrew/bin/docker",
-            "/opt/homebrew/bin/docker",
-            "/usr/local/bin/docker",
-            "/usr/bin/docker"
-        ]
-        let fm = FileManager.default
-        for path in candidates {
-            if fm.fileExists(atPath: path) {
-                return path
-            }
-        }
-        return "docker"
-    }()
-
-    // 每次实时检测（首次启动前 socket 尚不存在，不能缓存）
-    var dockerSock: String {
-        let primary = NSHomeDirectory() + "/.colima/default/docker.sock"
-        let fallback = NSHomeDirectory() + "/.colima/docker.sock"
-        if FileManager.default.fileExists(atPath: primary) {
-            return primary
-        }
-        return fallback
-    }
+    // 当前核心（Colima / OrbStack），路径与 socket 都由核心自己决定
+    var core: CoreBackend { return CoreBackend.current }
 
     // 清理上次异常退出残留的 SSH 复用连接、网络进程和 socket，否则下次 colima start 会卡死
     static let cleanupScript = """
@@ -73,9 +411,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     fi
     """
 
-    func runCleanup() {
+    static func runCleanup() {
         let task = Process()
-       task.environment = AppDelegate.toolEnvironment
+        task.environment = AppDelegate.toolEnvironment
         task.launchPath = "/bin/sh"
         task.arguments = ["-c", AppDelegate.cleanupScript]
         try? task.run()
@@ -87,11 +425,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var env = ProcessInfo.processInfo.environment
         let extra = ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.homebrew/bin"]
         env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        // DOCKER_CONTEXT 优先级高于 DOCKER_HOST，继承下来会让容器命令连到别的 Docker 环境
+        env.removeValue(forKey: "DOCKER_CONTEXT")
         return env
-    }()
-
-    lazy var logPath: String = {
-        return NSHomeDirectory() + "/.colima/_lima/colima/ha.stderr.log"
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -106,6 +442,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenuItem = NSMenuItem(title: "Docker 状态: 正在检测...", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+
+        coreMenuItem = NSMenuItem(title: "核心", action: nil, keyEquivalent: "")
+        coreSubMenu = NSMenu()
+        coreSubMenu.autoenablesItems = false
+        coreMenuItem.submenu = coreSubMenu
+        menu.addItem(coreMenuItem)
+        updateCoreMenu()
+
         menu.addItem(NSMenuItem.separator())
 
         startMenuItem = NSMenuItem(title: "启动 Docker (Start)", action: #selector(startDocker), keyEquivalent: "s")
@@ -150,11 +494,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         // 启动时自动检查，若未运行则自动拉起 Docker
-        let fileManager = FileManager.default
-        if !fileManager.fileExists(atPath: dockerSock) {
-            startDocker()
-        } else {
-            checkStatus()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let running = CoreBackend.current.isRunning
+            DispatchQueue.main.async {
+                if running {
+                    self.checkStatus()
+                } else {
+                    self.startDocker()
+                }
+            }
         }
 
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
@@ -167,12 +515,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     static func handleSignalExit() {
-        let task = Process()
-       task.environment = AppDelegate.toolEnvironment
-        task.launchPath = "/bin/sh"
-        task.arguments = ["-c", "colima stop 2>/dev/null"]
-        try? task.run()
-        task.waitUntilExit()
+        // 核心可能在运行期间被切换，按当前核心停
+        _ = CoreBackend.current.stop()
         exit(0)
     }
 
@@ -181,27 +525,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.watchdogPipe = pipe
 
         let process = Process()
-       process.environment = AppDelegate.toolEnvironment
+        process.environment = AppDelegate.toolEnvironment
         process.launchPath = "/bin/sh"
-        let script = """
-        cat > /dev/null
-        # 管道被操作系统内核关闭（主程序正常退出、闪退或被强杀）
-        # 先让 colima 正常关闭；20 秒内没关掉再强杀，避免留下孤儿进程
-        HA_PID=$(cat "$HOME/.colima/_lima/colima/ha.pid" 2>/dev/null)
-        VZ_PID=$(cat "$HOME/.colima/_lima/colima/vz.pid" 2>/dev/null)
-        colima stop 2>/dev/null &
-        STOP_PID=$!
-        for i in $(seq 1 20); do kill -0 "$STOP_PID" 2>/dev/null || break; sleep 1; done
-        if kill -0 "$STOP_PID" 2>/dev/null; then
-            kill "$STOP_PID" 2>/dev/null
-            [ -n "$HA_PID" ] && kill -TERM "$HA_PID" 2>/dev/null
-            [ -n "$VZ_PID" ] && kill -TERM "$VZ_PID" 2>/dev/null
-            sleep 2
-            [ -n "$HA_PID" ] && kill -9 "$HA_PID" 2>/dev/null
-            [ -n "$VZ_PID" ] && kill -9 "$VZ_PID" 2>/dev/null
-        fi
-        \(AppDelegate.cleanupScript)
-        """
+        let script = CoreBackend.watchdogScript
         process.arguments = ["-c", script]
         process.standardInput = pipe
         try? process.run()
@@ -214,26 +540,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func reclaimDockerProcesses() {
         self.pausedByDockerBarIds.removeAll()
-        let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: dockerSock) {
-            let task = Process()
-           task.environment = AppDelegate.toolEnvironment
-            task.launchPath = colimaPath
-            task.arguments = ["stop"]
-            do {
-                try task.run()
-                task.waitUntilExit()
-            } catch {}
+        let core = CoreBackend.current
+        // 用 isActive：引擎卡住时 ping 失败，但虚拟机还在，也要回收
+        if core.isActive {
+            _ = core.stop()
         }
     }
 
-    func updateStatusDisplay(status: String) {
+    func updateStatusDisplay(status: String, core displayCore: CoreBackend? = nil) {
         DispatchQueue.main.async {
+            let name = (displayCore ?? CoreBackend.current).displayName
             if let button = self.statusItem.button {
                 switch status {
                 case "running":
                     button.title = "🐳 🟢"
-                    self.statusMenuItem.title = "Docker 状态: 🟢 运行中"
+                    self.statusMenuItem.title = "Docker 状态: 🟢 运行中 (\(name))"
                     self.startMenuItem.isEnabled = false
                     self.stopMenuItem.isEnabled = true
                     self.restartMenuItem.isEnabled = true
@@ -247,7 +568,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.quitMenuItem.title = "退出并停止 Docker (Quit)"
                 case "stopped":
                     button.title = "🐳 ⚪️"
-                    self.statusMenuItem.title = "Docker 状态: ⚪️ 已停止 (0占用)"
+                    self.statusMenuItem.title = "Docker 状态: ⚪️ 已停止 (0占用) (\(name))"
                     self.startMenuItem.isEnabled = true
                     self.stopMenuItem.isEnabled = false
                     self.restartMenuItem.isEnabled = false
@@ -257,7 +578,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.quitMenuItem.title = "退出托盘 (Quit)"
                 case "starting":
                     button.title = "🐳 🟡"
-                    self.statusMenuItem.title = "Docker 状态: 🟡 正在启动..."
+                    self.statusMenuItem.title = "Docker 状态: 🟡 正在启动... (\(name))"
+                    self.startMenuItem.isEnabled = false
+                    self.stopMenuItem.isEnabled = false
+                    self.restartMenuItem.isEnabled = false
+                    self.pausedByDockerBarIds.removeAll()
+                    self.toggleContainersMenuItem.title = "暂停所有容器 (Pause All)"
+                    self.toggleContainersMenuItem.isEnabled = false
+                    self.quitMenuItem.title = "退出托盘 (Quit)"
+                case "switching":
+                    button.title = "🐳 🟡"
+                    self.statusMenuItem.title = "Docker 状态: 🟡 正在切换核心... (\(name))"
                     self.startMenuItem.isEnabled = false
                     self.stopMenuItem.isEnabled = false
                     self.restartMenuItem.isEnabled = false
@@ -267,7 +598,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.quitMenuItem.title = "退出托盘 (Quit)"
                 case "stopping":
                     button.title = "🐳 🟡"
-                    self.statusMenuItem.title = "Docker 状态: 🟡 正在停止并回收资源..."
+                    self.statusMenuItem.title = "Docker 状态: 🟡 正在停止并回收资源... (\(name))"
                     self.startMenuItem.isEnabled = false
                     self.stopMenuItem.isEnabled = false
                     self.restartMenuItem.isEnabled = false
@@ -277,7 +608,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.quitMenuItem.title = "正在退出..."
                 default:
                     button.title = "🐳 ⚪️"
-                    self.statusMenuItem.title = "Docker 状态: ⚪️ 检查中"
+                    self.statusMenuItem.title = "Docker 状态: ⚪️ 检查中 (\(name))"
                     self.toggleContainersMenuItem.isEnabled = false
                 }
             }
@@ -287,13 +618,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func checkStatus() {
         if isBusy { return }
         DispatchQueue.global(qos: .background).async {
-            let fileManager = FileManager.default
-            let isRunning = fileManager.fileExists(atPath: self.dockerSock)
-            if isRunning {
-                self.updateStatusDisplay(status: "running")
+            let core = CoreBackend.current
+            if core.isRunning {
+                self.updateStatusDisplay(status: "running", core: core)
             } else {
-                self.updateStatusDisplay(status: "stopped")
+                self.updateStatusDisplay(status: "stopped", core: core)
             }
+        }
+    }
+
+    // 启动 / 重启失败：状态回到 ⚪️（由 checkStatus 负责）并弹窗说明
+    func showStartFailedAlert(_ core: CoreBackend, action: String = "启动") {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "\(core.displayName) \(action)失败"
+            alert.informativeText = "命令执行出错或等待超时。请确认 \(core.displayName) 已正确安装，并可在终端或其自带界面中手动启动；也可以通过「查看实时日志」排查原因。"
+            alert.addButton(withTitle: "确定")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
         }
     }
 
@@ -302,17 +645,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isBusy = true
         updateStatusDisplay(status: "starting")
         DispatchQueue.global(qos: .userInitiated).async {
-            self.runCleanup()
-            let task = Process()
-           task.environment = AppDelegate.toolEnvironment
-            task.launchPath = self.colimaPath
-            task.arguments = ["start"]
-            do {
-                try task.run()
-                task.waitUntilExit()
-            } catch {}
+            let core = CoreBackend.current
+            let ok = core.start()
             self.isBusy = false
             self.checkStatus()
+            if !ok { self.showStartFailedAlert(core) }
         }
     }
 
@@ -321,14 +658,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isBusy = true
         updateStatusDisplay(status: "stopping")
         DispatchQueue.global(qos: .userInitiated).async {
-            let task = Process()
-           task.environment = AppDelegate.toolEnvironment
-            task.launchPath = self.colimaPath
-            task.arguments = ["stop"]
-            do {
-                try task.run()
-                task.waitUntilExit()
-            } catch {}
+            _ = CoreBackend.current.stop()
             self.isBusy = false
             self.checkStatus()
         }
@@ -339,43 +669,119 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isBusy = true
         updateStatusDisplay(status: "starting")
         DispatchQueue.global(qos: .userInitiated).async {
-            self.runCleanup()
-            let task = Process()
-           task.environment = AppDelegate.toolEnvironment
-            task.launchPath = self.colimaPath
-            task.arguments = ["restart"]
-            do {
-                try task.run()
-                task.waitUntilExit()
-            } catch {}
+            let core = CoreBackend.current
+            let ok = core.restart()
             self.isBusy = false
             self.checkStatus()
+            if !ok { self.showStartFailedAlert(core, action: "重启") }
+        }
+    }
+
+    // MARK: - 切换核心
+
+    // 菜单上的「核心: xxx ▸」子菜单：当前核心打勾，没安装的置灰并标「(未安装)」
+    func updateCoreMenu() {
+        let current = CoreBackend.current
+        coreMenuItem.title = "核心: \(current.displayName)"
+        coreSubMenu.removeAllItems()
+        for core in CoreBackend.allCases {
+            let installed = core.isInstalled
+            let item = NSMenuItem(title: installed ? core.displayName : "\(core.displayName) (未安装)",
+                                  action: #selector(selectCore(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = core.rawValue
+            item.state = (core == current) ? .on : .off
+            item.isEnabled = installed
+            coreSubMenu.addItem(item)
+        }
+    }
+
+    @objc func selectCore(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let target = CoreBackend(rawValue: raw) else { return }
+        let old = CoreBackend.current
+        if target == old || isBusy || !target.isInstalled { return }
+        isBusy = true  // 先占住，防止确认弹窗期间被别的操作重入
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            // 按核心自身状态判断，而不只看 Docker 引擎：启动中或引擎卡住时 ping 会失败，但虚拟机还在
+            let oldActive = old.isActive  // 可能耗时，放后台
+            DispatchQueue.main.async {
+                if oldActive {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "切换到 \(target.displayName)"
+                    alert.informativeText = "切换会停止当前核心里正在运行的所有容器，确定吗？"
+                    alert.addButton(withTitle: "确定切换")
+                    alert.addButton(withTitle: "取消")
+                    NSApp.activate(ignoringOtherApps: true)
+                    if alert.runModal() != .alertFirstButtonReturn {
+                        self.isBusy = false
+                        return
+                    }
+                }
+                self.performSwitch(from: old, to: target)
+            }
+        }
+    }
+
+    // 调用时 isBusy 已为 true；先停旧核心并确认它自身已退出，再切换并启动新核心
+    func performSwitch(from old: CoreBackend, to target: CoreBackend) {
+        updateStatusDisplay(status: "switching", core: old)
+        DispatchQueue.global(qos: .userInitiated).async {
+            if old.isActive {
+                _ = old.stop()
+                if !old.waitUntilInactive(seconds: 10) {
+                    // 旧核心没停掉，不切换，避免两个核心同时占用资源
+                    self.isBusy = false
+                    self.checkStatus()
+                    DispatchQueue.main.async {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "切换失败"
+                        alert.informativeText = "\(old.displayName) 未能停止，已保持当前核心不变。"
+                        alert.addButton(withTitle: "确定")
+                        NSApp.activate(ignoringOtherApps: true)
+                        alert.runModal()
+                    }
+                    return
+                }
+            }
+            CoreBackend.current = target
+            DispatchQueue.main.async { self.updateCoreMenu() }
+            self.updateStatusDisplay(status: "starting", core: target)
+            let ok = target.start()
+            self.isBusy = false
+            self.checkStatus()
+            if !ok { self.showStartFailedAlert(target) }
         }
     }
 
     // MARK: - 容器级别智能挂起与专属恢复 (Toggle Pause / Resume)
 
     func menuWillOpen(_ menu: NSMenu) {
-        if FileManager.default.fileExists(atPath: self.dockerSock) && !isBusy {
+        updateCoreMenu()
+        if !isBusy {
             refreshContainersCount()
         }
     }
 
     func refreshContainersCount() {
-        guard FileManager.default.fileExists(atPath: self.dockerSock) else {
-            DispatchQueue.main.async {
-                self.pausedByDockerBarIds.removeAll()
-                self.toggleContainersMenuItem?.title = "暂停所有容器 (Pause All)"
-                self.toggleContainersMenuItem?.isEnabled = false
-            }
-            return
-        }
         DispatchQueue.global(qos: .userInitiated).async {
+            let core = CoreBackend.current
+            guard core.isRunning else {
+                DispatchQueue.main.async {
+                    self.pausedByDockerBarIds.removeAll()
+                    self.toggleContainersMenuItem?.title = "暂停所有容器 (Pause All)"
+                    self.toggleContainersMenuItem?.isEnabled = false
+                }
+                return
+            }
             let script = """
             export PATH="$HOME/.homebrew/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-            export DOCKER_HOST="unix://\(self.dockerSock)"
-            RUNNING=$(\(self.dockerPath) ps -q --filter "status=running" 2>/dev/null | grep -c . || true)
-            PAUSED_IDS=$(\(self.dockerPath) ps -q --filter "status=paused" 2>/dev/null)
+            export DOCKER_HOST="unix://\(core.sock)"
+            RUNNING=$(\(core.dockerPath) ps -q --filter "status=running" 2>/dev/null | grep -c . || true)
+            PAUSED_IDS=$(\(core.dockerPath) ps -q --filter "status=paused" 2>/dev/null)
             echo "---SEP---"
             echo "$RUNNING"
             echo "---SEP---"
@@ -440,10 +846,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func pauseAllRunningContainers() {
         NSLog("[DockerBar] 触发一键挂起所有运行中容器...")
         DispatchQueue.global(qos: .userInitiated).async {
+            let core = CoreBackend.current
             let script = """
             export PATH="$HOME/.homebrew/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-            export DOCKER_HOST="unix://\(self.dockerSock)"
-            \(self.dockerPath) ps -q --filter "status=running" 2>/dev/null
+            export DOCKER_HOST="unix://\(core.sock)"
+            \(core.dockerPath) ps -q --filter "status=running" 2>/dev/null
             """
             let task = Process()
             task.environment = AppDelegate.toolEnvironment
@@ -463,8 +870,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !ids.isEmpty {
                     let pauseScript = """
                     export PATH="$HOME/.homebrew/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-                    export DOCKER_HOST="unix://\(self.dockerSock)"
-                    echo "\(ids.joined(separator: " "))" | xargs \(self.dockerPath) pause 2>/dev/null
+                    export DOCKER_HOST="unix://\(core.sock)"
+                    echo "\(ids.joined(separator: " "))" | xargs \(core.dockerPath) pause 2>/dev/null
                     """
                     let pauseTask = Process()
                     pauseTask.environment = AppDelegate.toolEnvironment
@@ -492,10 +899,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSLog("[DockerBar] 准备恢复由 DockerBar 暂停的容器，记录目标: \(targets)")
         DispatchQueue.global(qos: .userInitiated).async {
             // 先获取当前确实还处于 paused 状态的容器，取交集，确保绝不误恢复其它容器
+            let core = CoreBackend.current
             let script = """
             export PATH="$HOME/.homebrew/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-            export DOCKER_HOST="unix://\(self.dockerSock)"
-            \(self.dockerPath) ps -q --filter "status=paused" 2>/dev/null
+            export DOCKER_HOST="unix://\(core.sock)"
+            \(core.dockerPath) ps -q --filter "status=paused" 2>/dev/null
             """
             let task = Process()
             task.environment = AppDelegate.toolEnvironment
@@ -516,8 +924,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !toResume.isEmpty {
                     let unpauseScript = """
                     export PATH="$HOME/.homebrew/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-                    export DOCKER_HOST="unix://\(self.dockerSock)"
-                    echo "\(Array(toResume).joined(separator: " "))" | xargs \(self.dockerPath) unpause 2>/dev/null
+                    export DOCKER_HOST="unix://\(core.sock)"
+                    echo "\(Array(toResume).joined(separator: " "))" | xargs \(core.dockerPath) unpause 2>/dev/null
                     """
                     let unpauseTask = Process()
                     unpauseTask.environment = AppDelegate.toolEnvironment
@@ -539,32 +947,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func openTerminal() {
+    // 在 Terminal 里执行一条 shell 命令（shell 命令里的反斜杠和双引号要为 AppleScript 转义）
+    func runInTerminal(_ shellCommand: String) {
         let task = Process()
-       task.environment = AppDelegate.toolEnvironment
+        task.environment = AppDelegate.toolEnvironment
         task.launchPath = "/usr/bin/osascript"
         task.arguments = [
             "-e", "tell application \"Terminal\" to activate",
-            "-e", "tell application \"Terminal\" to do script \"docker ps\""
+            "-e", "tell application \"Terminal\" to do script \"" + appleScriptEscape(shellCommand) + "\""
         ]
         try? task.run()
     }
 
+    @objc func openTerminal() {
+        let core = CoreBackend.current
+        // 先清掉 shell 配置里可能设置的 DOCKER_CONTEXT（它优先级高于 DOCKER_HOST）
+        runInTerminal("unset DOCKER_CONTEXT; export DOCKER_HOST=" + shellQuote("unix://" + core.sock) + "; " + shellQuote(core.dockerPath) + " ps")
+    }
+
     @objc func openLogs() {
-        let task = Process()
-       task.environment = AppDelegate.toolEnvironment
-        task.launchPath = "/usr/bin/osascript"
-        task.arguments = [
-            "-e", "tell application \"Terminal\" to activate",
-            "-e", "tell application \"Terminal\" to do script \"tail -n 50 -f " + logPath + "\""
-        ]
-        try? task.run()
+        let core = CoreBackend.current
+        if let folder = core.logFallbackFolder, !FileManager.default.fileExists(atPath: core.logPath) {
+            // 日志文件还没生成，改为打开日志文件夹
+            let task = Process()
+            task.launchPath = "/usr/bin/open"
+            task.arguments = [folder]
+            try? task.run()
+            return
+        }
+        runInTerminal("tail -n 50 -f " + shellQuote(core.logPath))
     }
 
     @objc func showAbout() {
         let alert = NSAlert()
-        alert.messageText = "DockerBar v1.0.0"
-        alert.informativeText = "极轻量、原生的 macOS 状态栏 Docker 容器生命周期管理工具。\n\n特点：\n• 进程强生命周期绑定（退出即彻底释放资源）\n• 内核管道看门狗防孤儿进程\n• 一键冻结与秒级唤醒容器 (Pause / Resume)\n• 极低内存常驻 (~15MB)\n\n开源协议: MIT License"
+        alert.messageText = "DockerBar v1.1.0"
+        alert.informativeText = "极轻量、原生的 macOS 状态栏 Docker 容器生命周期管理工具。\n\n特点：\n• 进程强生命周期绑定（退出即彻底释放资源）\n• 内核管道看门狗防孤儿进程\n• 一键冻结与秒级唤醒容器 (Pause / Resume)\n• 支持切换核心：Colima / OrbStack\n• 极低内存常驻 (~15MB)\n\n开源协议: MIT License"
         alert.addButton(withTitle: "确定")
         alert.runModal()
     }

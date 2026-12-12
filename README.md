@@ -19,6 +19,7 @@
   - `🐳 🟡`：正在启动 / 正在停止中
 - ⏸️ **一键秒级挂起与唤醒（Pause / Resume All）**：
   - 支持一键冻结所有运行中容器（释放 CPU 占用，保留内存现场），无需关闭虚拟机即可快速降温降噪；随时秒级解冻恢复。
+- 🔀 **一键切换核心**：菜单里可在 **Colima / OrbStack** 两种核心间切换（选择会被记住，默认 Colima）；启动、停止、状态灯、暂停/恢复、退出即回收与看门狗对两种核心都生效。
 - ⚡️ **全版本支持**：特别优化对老款 Mac（macOS 13 Ventura / Intel 处理器 / 8GB 内存无风扇 MacBook 等）的运行支持。
 
 ---
@@ -38,10 +39,14 @@
 ## 🚀 快速开始
 
 ### 1. 安装底层运行时依赖
-DockerBar 基于 Colima 和 Docker CLI 驱动：
-```bash
-brew install colima docker
-```
+DockerBar 支持两种核心，任选其一安装即可（菜单里未安装的核心会置灰）：
+- **Colima**（默认）：
+  ```bash
+  brew install colima docker
+  ```
+- **OrbStack**：安装官方 App 即可（`brew install --cask orbstack`）。
+
+> 暂不支持 Docker Desktop：它启动时的残留进程清理会把 DockerBar 当作自身残留进程强制结束，且该判断规则未公开、会随版本变化，无法稳定规避。Docker Desktop 自带托盘与资源节省模式，可直接使用。
 
 ### 2. 下载或构建 DockerBar
 您可以直接在 [Releases](../../releases) 下载预编译产物，或通过一行命令本地编译：
