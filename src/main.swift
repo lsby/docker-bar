@@ -98,14 +98,42 @@ enum CoreBackend: String, CaseIterable {
         case .orbstack:
             return NSHomeDirectory() + "/.orbstack/run/docker.sock"
         case .dockerDesktop:
-            // 新版在 ~/.docker/run/docker.sock；很老的版本只有 /var/run/docker.sock
+            // 新版在 ~/.docker/run/docker.sock；很老的版本只有 /var/run/docker.sock。
+            // 但 /var/run/docker.sock 是共享路径，OrbStack 等也会把它链接到自己的 socket，
+            // 所以只有它最终指向 Docker Desktop 自己的目录时才用，否则会把别的核心当成 Docker Desktop。
             let primary = NSHomeDirectory() + "/.docker/run/docker.sock"
             let legacy = "/var/run/docker.sock"
-            if !FileManager.default.fileExists(atPath: primary) && FileManager.default.fileExists(atPath: legacy) {
+            if !FileManager.default.fileExists(atPath: primary),
+               FileManager.default.fileExists(atPath: legacy),
+               CoreBackend.legacySockBelongsToDockerDesktop(legacy) {
                 return legacy
             }
             return primary
         }
+    }
+
+    // 顺着符号链接找到 socket 的真实位置，只认 Docker Desktop 自己的目录
+    static func legacySockBelongsToDockerDesktop(_ path: String) -> Bool {
+        let fm = FileManager.default
+        var current = path
+        var isLink = false
+        for _ in 0..<8 {
+            guard let dest = try? fm.destinationOfSymbolicLink(atPath: current) else { break }
+            isLink = true
+            if dest.hasPrefix("/") {
+                current = dest
+            } else {
+                current = ((current as NSString).deletingLastPathComponent as NSString).appendingPathComponent(dest)
+            }
+        }
+        // 不是链接的真实 socket 无法判断归属，宁可不用
+        guard isLink else { return false }
+        let home = NSHomeDirectory()
+        let owned = [
+            home + "/Library/Containers/com.docker.docker/",
+            home + "/.docker/"
+        ]
+        return owned.contains { current.hasPrefix($0) }
     }
 
     var logPath: String {
