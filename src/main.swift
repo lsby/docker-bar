@@ -177,6 +177,39 @@ enum CoreBackend: String, CaseIterable {
         }
     }
 
+    // 核心本身（虚拟机 / 后台进程）是否还活着。和 isRunning 不同：核心正在启动、
+    // 或 Docker 引擎卡住导致 /_ping 失败时，isRunning 是 false，但这里仍是 true。
+    // 只用于「要不要停、停干净没有」的判断（切换核心、退出回收），不用于状态灯。
+    var isActive: Bool {
+        if isRunning { return true }
+        switch self {
+        case .colima:
+            if CoreBackend.run(CoreBackend.colimaPath, ["status"], timeout: 15) == 0 { return true }
+            return CoreBackend.processAlive("limactl hostagent .*/\\.colima/_lima/colima")
+        case .orbstack:
+            if let orbctl = CoreBackend.orbctlPath {
+                let (code, out) = CoreBackend.runCapture(orbctl, ["status"], timeout: 15)
+                if code == 0 && out.trimmingCharacters(in: .whitespacesAndNewlines) != "Stopped" { return true }
+            }
+            return CoreBackend.processAlive("OrbStack Helper")
+        case .dockerDesktop:
+            return CoreBackend.processAlive("com\\.docker\\.backend")
+        }
+    }
+
+    static func processAlive(_ pattern: String) -> Bool {
+        return run("/usr/bin/pgrep", ["-f", pattern], timeout: 5) == 0
+    }
+
+    // 轮询直到核心本身完全退出，最长 seconds 秒
+    func waitUntilInactive(seconds: Int) -> Bool {
+        for _ in 0..<seconds {
+            if !isActive { return true }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        return !isActive
+    }
+
     // 通过 unix socket 发 GET /_ping，收到包含 "OK" 的响应才算运行；带超时，不起子进程
     static func ping(sock: String, timeout: Int = 1) -> Bool {
         guard FileManager.default.fileExists(atPath: sock) else { return false }
@@ -260,6 +293,31 @@ enum CoreBackend: String, CaseIterable {
         return task.terminationStatus
     }
 
+    // 同 run，但收集标准输出
+    static func runCapture(_ launchPath: String, _ args: [String], timeout: TimeInterval) -> (Int32, String) {
+        let task = Process()
+        task.environment = AppDelegate.toolEnvironment
+        task.launchPath = launchPath
+        task.arguments = args
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
+        do {
+            try task.run()
+        } catch {
+            return (-1, "")
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            task.terminate()
+            _ = done.wait(timeout: .now() + 3)
+            return (-2, "")
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return (task.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
     // MARK: 启动 / 停止 / 重启（均为阻塞调用，只能在后台线程用）
 
     func start() -> Bool {
@@ -295,18 +353,19 @@ enum CoreBackend: String, CaseIterable {
             } else {
                 CoreBackend.run("/usr/bin/osascript", ["-e", "quit app \"OrbStack\""])
             }
-            return waitUntil(running: false, seconds: 30)
+            // 等核心自身退出，而不只是 Docker 引擎不再响应
+            return waitUntilInactive(seconds: 30)
         case .dockerDesktop:
-            if !isRunning { return true }
+            if !isActive { return true }
             let limit = forExit ? 30 : 60
             let viaCLI = CoreBackend.run(dockerPath, ["desktop", "stop"], timeout: TimeInterval(limit)) == 0
             if !viaCLI {
                 CoreBackend.run("/usr/bin/osascript", ["-e", "quit app \"Docker\""])
             }
-            if waitUntil(running: false, seconds: limit) { return true }
+            if waitUntilInactive(seconds: limit) { return true }
             if forExit {
                 CoreBackend.run("/usr/bin/pkill", ["-TERM", "-f", "com.docker.backend"])
-                return waitUntil(running: false, seconds: 5)
+                return waitUntilInactive(seconds: 5)
             }
             return false
         }
@@ -447,6 +506,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var env = ProcessInfo.processInfo.environment
         let extra = ["/opt/homebrew/bin", "/usr/local/bin", NSHomeDirectory() + "/.homebrew/bin"]
         env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        // DOCKER_CONTEXT 优先级高于 DOCKER_HOST，继承下来会让容器命令连到别的 Docker 环境
+        env.removeValue(forKey: "DOCKER_CONTEXT")
         return env
     }()
 
@@ -561,7 +622,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func reclaimDockerProcesses() {
         self.pausedByDockerBarIds.removeAll()
         let core = CoreBackend.current
-        if core.isRunning {
+        // 用 isActive：引擎卡住时 ping 失败，但虚拟机还在，也要回收
+        if core.isActive {
             _ = core.stop(forExit: true)
         }
     }
@@ -723,9 +785,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isBusy = true  // 先占住，防止确认弹窗期间被别的操作重入
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let oldRunning = old.isRunning  // ping 可能耗时，放后台
+            // 按核心自身状态判断，而不只看 Docker 引擎：启动中或引擎卡住时 ping 会失败，但虚拟机还在
+            let oldActive = old.isActive  // 可能耗时，放后台
             DispatchQueue.main.async {
-                if oldRunning {
+                if oldActive {
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = "切换到 \(target.displayName)"
@@ -738,18 +801,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return
                     }
                 }
-                self.performSwitch(from: old, to: target, oldRunning: oldRunning)
+                self.performSwitch(from: old, to: target)
             }
         }
     }
 
-    // 调用时 isBusy 已为 true；先停旧核心，再切换并启动新核心
-    func performSwitch(from old: CoreBackend, to target: CoreBackend, oldRunning: Bool) {
+    // 调用时 isBusy 已为 true；先停旧核心并确认它自身已退出，再切换并启动新核心
+    func performSwitch(from old: CoreBackend, to target: CoreBackend) {
         updateStatusDisplay(status: "switching", core: old)
         DispatchQueue.global(qos: .userInitiated).async {
-            if oldRunning {
+            if old.isActive {
                 _ = old.stop()
-                if old.isRunning {
+                if !old.waitUntilInactive(seconds: 10) {
                     // 旧核心没停掉，不切换，避免两个核心同时占用资源
                     self.isBusy = false
                     self.checkStatus()
@@ -979,7 +1042,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openTerminal() {
         let core = CoreBackend.current
-        runInTerminal("export DOCKER_HOST=" + shellQuote("unix://" + core.sock) + "; " + shellQuote(core.dockerPath) + " ps")
+        // 先清掉 shell 配置里可能设置的 DOCKER_CONTEXT（它优先级高于 DOCKER_HOST）
+        runInTerminal("unset DOCKER_CONTEXT; export DOCKER_HOST=" + shellQuote("unix://" + core.sock) + "; " + shellQuote(core.dockerPath) + " ps")
     }
 
     @objc func openLogs() {
