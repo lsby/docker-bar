@@ -98,7 +98,13 @@ enum CoreBackend: String, CaseIterable {
         case .orbstack:
             return NSHomeDirectory() + "/.orbstack/run/docker.sock"
         case .dockerDesktop:
-            return NSHomeDirectory() + "/.docker/run/docker.sock"
+            // 新版在 ~/.docker/run/docker.sock；很老的版本只有 /var/run/docker.sock
+            let primary = NSHomeDirectory() + "/.docker/run/docker.sock"
+            let legacy = "/var/run/docker.sock"
+            if !FileManager.default.fileExists(atPath: primary) && FileManager.default.fileExists(atPath: legacy) {
+                return legacy
+            }
+            return primary
         }
     }
 

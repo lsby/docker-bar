@@ -4,7 +4,7 @@ set -e
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="DockerBar"
 VERSION="1.1.0"
-ARCH="$(uname -m)"
+ARCH="universal"
 OUTPUT_DIR="${PROJECT_ROOT}/dist"
 APP_BUNDLE="${OUTPUT_DIR}/${APP_NAME}.app"
 
@@ -15,8 +15,17 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 mkdir -p "${APP_BUNDLE}/Contents/Resources"
 
-# 编译 Swift 源码
-swiftc -O -o "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}" "${PROJECT_ROOT}/src/main.swift"
+# 编译 Swift 源码：分别编 Apple 芯片和 Intel 两份，再合成通用二进制
+# 最低系统定在 macOS 13，否则会默认跟随编译机的系统版本，老电脑打不开
+MIN_MACOS="13.0"
+BUILD_TMP="$(mktemp -d)"
+for TARGET_ARCH in arm64 x86_64; do
+    swiftc -O -target "${TARGET_ARCH}-apple-macos${MIN_MACOS}" \
+        -o "${BUILD_TMP}/${APP_NAME}-${TARGET_ARCH}" "${PROJECT_ROOT}/src/main.swift"
+done
+lipo -create -output "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}" \
+    "${BUILD_TMP}/${APP_NAME}-arm64" "${BUILD_TMP}/${APP_NAME}-x86_64"
+rm -rf "${BUILD_TMP}"
 
 # 生成 Info.plist
 cat << PLIST > "${APP_BUNDLE}/Contents/Info.plist"
@@ -38,6 +47,8 @@ cat << PLIST > "${APP_BUNDLE}/Contents/Info.plist"
     <string>${VERSION}</string>
     <key>LSUIElement</key>
     <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>${MIN_MACOS}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
