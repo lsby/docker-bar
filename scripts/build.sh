@@ -3,7 +3,7 @@ set -e
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="DockerBar"
-VERSION="1.0.0"
+VERSION="1.1.0"
 ARCH="$(uname -m)"
 OUTPUT_DIR="${PROJECT_ROOT}/dist"
 APP_BUNDLE="${OUTPUT_DIR}/${APP_NAME}.app"
