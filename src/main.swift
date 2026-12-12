@@ -310,7 +310,8 @@ enum CoreBackend: String, CaseIterable {
             return CoreBackend.run(CoreBackend.colimaPath, ["restart"]) == 0
         case .orbstack:
             if let orbctl = CoreBackend.orbctlPath {
-                return CoreBackend.run(orbctl, ["restart"]) == 0 && waitUntil(running: true, seconds: 60)
+                // restart 必须指定目标；docker 是 OrbStack 内置的 Docker 引擎（没建 Linux 机器时也存在）
+                return CoreBackend.run(orbctl, ["restart", "docker"]) == 0 && waitUntil(running: true, seconds: 60)
             }
             return stop() && start()
         }
