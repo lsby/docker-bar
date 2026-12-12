@@ -1,11 +1,10 @@
 import Cocoa
 
-// MARK: - 核心抽象（Colima / OrbStack / Docker Desktop）
+// MARK: - 核心抽象（Colima / OrbStack）
 
 enum CoreBackend: String, CaseIterable {
     case colima
     case orbstack
-    case dockerDesktop
 
     static let defaultsKey = "coreBackend"
     static let bundleId = "com.lsby.DockerBar"
@@ -26,7 +25,6 @@ enum CoreBackend: String, CaseIterable {
         switch self {
         case .colima: return "Colima"
         case .orbstack: return "OrbStack"
-        case .dockerDesktop: return "Docker Desktop"
         }
     }
 
@@ -77,11 +75,6 @@ enum CoreBackend: String, CaseIterable {
                 NSHomeDirectory() + "/.orbstack/bin/docker",
                 "/Applications/OrbStack.app/Contents/MacOS/xbin/docker"
             ] + CoreBackend.genericDockerCandidates, fallback: "docker")
-        case .dockerDesktop:
-            return CoreBackend.firstExisting([
-                "/Applications/Docker.app/Contents/Resources/bin/docker",
-                "/usr/local/bin/docker"
-            ] + CoreBackend.genericDockerCandidates, fallback: "docker")
         }
     }
 
@@ -97,50 +90,13 @@ enum CoreBackend: String, CaseIterable {
             return fallback
         case .orbstack:
             return NSHomeDirectory() + "/.orbstack/run/docker.sock"
-        case .dockerDesktop:
-            // 新版在 ~/.docker/run/docker.sock；很老的版本只有 /var/run/docker.sock。
-            // 但 /var/run/docker.sock 是共享路径，OrbStack 等也会把它链接到自己的 socket，
-            // 所以只有它最终指向 Docker Desktop 自己的目录时才用，否则会把别的核心当成 Docker Desktop。
-            let primary = NSHomeDirectory() + "/.docker/run/docker.sock"
-            let legacy = "/var/run/docker.sock"
-            if !FileManager.default.fileExists(atPath: primary),
-               FileManager.default.fileExists(atPath: legacy),
-               CoreBackend.legacySockBelongsToDockerDesktop(legacy) {
-                return legacy
-            }
-            return primary
         }
-    }
-
-    // 顺着符号链接找到 socket 的真实位置，只认 Docker Desktop 自己的目录
-    static func legacySockBelongsToDockerDesktop(_ path: String) -> Bool {
-        let fm = FileManager.default
-        var current = path
-        var isLink = false
-        for _ in 0..<8 {
-            guard let dest = try? fm.destinationOfSymbolicLink(atPath: current) else { break }
-            isLink = true
-            if dest.hasPrefix("/") {
-                current = dest
-            } else {
-                current = ((current as NSString).deletingLastPathComponent as NSString).appendingPathComponent(dest)
-            }
-        }
-        // 不是链接的真实 socket 无法判断归属，宁可不用
-        guard isLink else { return false }
-        let home = NSHomeDirectory()
-        let owned = [
-            home + "/Library/Containers/com.docker.docker/",
-            home + "/.docker/"
-        ]
-        return owned.contains { current.hasPrefix($0) }
     }
 
     var logPath: String {
         switch self {
         case .colima: return NSHomeDirectory() + "/.colima/_lima/colima/ha.stderr.log"
         case .orbstack: return NSHomeDirectory() + "/.orbstack/log/vmgr.log"
-        case .dockerDesktop: return NSHomeDirectory() + "/Library/Containers/com.docker.docker/Data/log/host/com.docker.backend.log"
         }
     }
 
@@ -149,7 +105,6 @@ enum CoreBackend: String, CaseIterable {
         switch self {
         case .colima: return nil
         case .orbstack: return NSHomeDirectory() + "/.orbstack/log"
-        case .dockerDesktop: return NSHomeDirectory() + "/Library/Containers/com.docker.docker/Data/log/host"
         }
     }
 
@@ -160,8 +115,6 @@ enum CoreBackend: String, CaseIterable {
             return fm.fileExists(atPath: CoreBackend.colimaPath)
         case .orbstack:
             return fm.fileExists(atPath: "/Applications/OrbStack.app") || CoreBackend.orbctlPath != nil
-        case .dockerDesktop:
-            return fm.fileExists(atPath: "/Applications/Docker.app")
         }
     }
 
@@ -172,7 +125,7 @@ enum CoreBackend: String, CaseIterable {
         switch self {
         case .colima:
             return FileManager.default.fileExists(atPath: sock)
-        case .orbstack, .dockerDesktop:
+        case .orbstack:
             return CoreBackend.ping(sock: sock)
         }
     }
@@ -192,8 +145,6 @@ enum CoreBackend: String, CaseIterable {
                 if code == 0 && out.trimmingCharacters(in: .whitespacesAndNewlines) != "Stopped" { return true }
             }
             return CoreBackend.processAlive("OrbStack Helper")
-        case .dockerDesktop:
-            return CoreBackend.processAlive("com\\.docker\\.backend")
         }
     }
 
@@ -334,16 +285,10 @@ enum CoreBackend: String, CaseIterable {
                 ok = CoreBackend.run("/usr/bin/open", ["-a", "OrbStack"]) == 0
             }
             return ok && waitUntil(running: true, seconds: 60)
-        case .dockerDesktop:
-            if isRunning { return true }
-            // open 立即返回，需要轮询 ping 等 Docker Desktop 真正就绪
-            guard CoreBackend.run("/usr/bin/open", ["-a", "Docker"]) == 0 else { return false }
-            return waitUntil(running: true, seconds: 120)
         }
     }
 
-    // forExit: 退出 App / 看门狗场景，Docker Desktop 超时更短并补一刀 SIGTERM（不用 kill -9）
-    func stop(forExit: Bool = false) -> Bool {
+    func stop() -> Bool {
         switch self {
         case .colima:
             return CoreBackend.run(CoreBackend.colimaPath, ["stop"]) == 0
@@ -355,19 +300,6 @@ enum CoreBackend: String, CaseIterable {
             }
             // 等核心自身退出，而不只是 Docker 引擎不再响应
             return waitUntilInactive(seconds: 30)
-        case .dockerDesktop:
-            if !isActive { return true }
-            let limit = forExit ? 30 : 60
-            let viaCLI = CoreBackend.run(dockerPath, ["desktop", "stop"], timeout: TimeInterval(limit)) == 0
-            if !viaCLI {
-                CoreBackend.run("/usr/bin/osascript", ["-e", "quit app \"Docker\""])
-            }
-            if waitUntilInactive(seconds: limit) { return true }
-            if forExit {
-                CoreBackend.run("/usr/bin/pkill", ["-TERM", "-f", "com.docker.backend"])
-                return waitUntilInactive(seconds: 5)
-            }
-            return false
         }
     }
 
@@ -380,8 +312,6 @@ enum CoreBackend: String, CaseIterable {
             if let orbctl = CoreBackend.orbctlPath {
                 return CoreBackend.run(orbctl, ["restart"]) == 0 && waitUntil(running: true, seconds: 60)
             }
-            return stop() && start()
-        case .dockerDesktop:
             return stop() && start()
         }
     }
@@ -413,15 +343,6 @@ enum CoreBackend: String, CaseIterable {
                 return "\"\(orbctl)\" stop >/dev/null 2>&1"
             }
             return "osascript -e 'quit app \"OrbStack\"' >/dev/null 2>&1"
-        case .dockerDesktop:
-            // pgrep 里写 [c]om 是为了不匹配到脚本自身的命令行
-            return """
-            ( "\(dockerPath)" desktop stop >/dev/null 2>&1 || osascript -e 'quit app "Docker"' >/dev/null 2>&1 ) &
-            for i in $(seq 1 30); do pgrep -f '[c]om.docker.backend' >/dev/null 2>&1 || break; sleep 1; done
-            if pgrep -f '[c]om.docker.backend' >/dev/null 2>&1; then
-                pkill -TERM -f '[c]om.docker.backend' 2>/dev/null
-            fi
-            """
         }
     }
 
@@ -430,14 +351,11 @@ enum CoreBackend: String, CaseIterable {
         return """
         cat > /dev/null
         # 管道被操作系统内核关闭（主程序正常退出、闪退或被强杀）
-        # 核心可能在运行期间被切换，所以这里读当前核心；读不到就当 colima
+        # 核心可能在运行期间被切换，所以这里读当前核心；读不到（或旧版本存的其他值）就当 colima
         CORE=$(defaults read \(bundleId) \(defaultsKey) 2>/dev/null)
         case "$CORE" in
         orbstack)
         \(CoreBackend.orbstack.watchdogStopScript)
-        ;;
-        dockerDesktop)
-        \(CoreBackend.dockerDesktop.watchdogStopScript)
         ;;
         *)
         \(CoreBackend.colima.watchdogStopScript)
@@ -477,7 +395,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // 记录由 DockerBar 主动挂起的容器 ID，确保恢复时只恢复这批容器
     var pausedByDockerBarIds: Set<String> = []
 
-    // 当前核心（Colima / OrbStack / Docker Desktop），路径与 socket 都由核心自己决定
+    // 当前核心（Colima / OrbStack），路径与 socket 都由核心自己决定
     var core: CoreBackend { return CoreBackend.current }
 
     // 清理上次异常退出残留的 SSH 复用连接、网络进程和 socket，否则下次 colima start 会卡死
@@ -597,7 +515,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func handleSignalExit() {
         // 核心可能在运行期间被切换，按当前核心停
-        _ = CoreBackend.current.stop(forExit: true)
+        _ = CoreBackend.current.stop()
         exit(0)
     }
 
@@ -624,7 +542,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let core = CoreBackend.current
         // 用 isActive：引擎卡住时 ping 失败，但虚拟机还在，也要回收
         if core.isActive {
-            _ = core.stop(forExit: true)
+            _ = core.stop()
         }
     }
 
@@ -1062,7 +980,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func showAbout() {
         let alert = NSAlert()
         alert.messageText = "DockerBar v1.1.0"
-        alert.informativeText = "极轻量、原生的 macOS 状态栏 Docker 容器生命周期管理工具。\n\n特点：\n• 进程强生命周期绑定（退出即彻底释放资源）\n• 内核管道看门狗防孤儿进程\n• 一键冻结与秒级唤醒容器 (Pause / Resume)\n• 支持切换核心：Colima / OrbStack / Docker Desktop\n• 极低内存常驻 (~15MB)\n\n开源协议: MIT License"
+        alert.informativeText = "极轻量、原生的 macOS 状态栏 Docker 容器生命周期管理工具。\n\n特点：\n• 进程强生命周期绑定（退出即彻底释放资源）\n• 内核管道看门狗防孤儿进程\n• 一键冻结与秒级唤醒容器 (Pause / Resume)\n• 支持切换核心：Colima / OrbStack\n• 极低内存常驻 (~15MB)\n\n开源协议: MIT License"
         alert.addButton(withTitle: "确定")
         alert.runModal()
     }
